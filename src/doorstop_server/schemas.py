@@ -1,4 +1,4 @@
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -235,3 +235,56 @@ class BatchResponse(BaseModel):
     results: List[BatchItemResult]
     # The edit's operations in words ("set testrun"), for the confirmation (FR-010).
     operations: List[str]
+
+
+class MatrixRequest(BaseModel):
+    # The matrix cell text (spec 038, contracts/matrix-cell.md).
+    query: str
+    # doorstop.matrix.presets: name -> cell sections; the cell picks one with `preset:`.
+    presets: Dict[str, Any] = {}
+
+
+class MatrixError(BaseModel):
+    message: str
+    # 1-based line within the cell; None when the error has no place (e.g. comes from a preset).
+    line: Optional[int] = None
+
+
+class MatrixCheckResponse(BaseModel):
+    errors: List[MatrixError]
+
+
+class MatrixColumn(BaseModel):
+    sha: str
+    label: str
+    date: str
+
+
+class MatrixCell(BaseModel):
+    state: Literal["absent", "empty", "valid", "invalid"]
+    value: str = ""
+    causes: List[str] = []
+
+
+class MatrixRow(BaseModel):
+    uid: str
+    # The same item's file in the working copy (the UID link opens it).
+    path: str
+    text: str
+    cells: List[MatrixCell]
+
+
+class MatrixHeader(BaseModel):
+    at: str
+    axes: List[str]
+    rowCount: int
+    columnCount: int
+    evaluatedAt: str
+
+
+class MatrixResponse(BaseModel):
+    header: Optional[MatrixHeader] = None
+    columns: List[MatrixColumn] = []
+    rows: List[MatrixRow] = []
+    editable: bool = False
+    errors: List[MatrixError] = []

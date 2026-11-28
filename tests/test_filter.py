@@ -374,3 +374,11 @@ def test_invalid_edit_section_fails_the_run(project):
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == "INVALID_EDIT"
     assert "apendEntry" in response.json()["error"]["message"]
+
+
+# Spec 038 FR-003
+def test_in_matches_any_listed_value(project):
+    response = run(project, 'uid in ["TST-001", "TST-003", "TST-404"]')
+    assert response.status_code == 200, response.text
+    assert [item["uid"] for item in response.json()["items"]] == ["TST-001", "TST-003"]
+    assert run(project, "uid in [1, true]").json()["items"] == []

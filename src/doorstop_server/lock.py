@@ -5,7 +5,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from doorstop_server import timing
 
-_UNLOCKED_PATHS = {"/health", "/validate"}
+# /matrix/check only parses the request text; it is background work while typing (spec 038).
+_UNLOCKED_PATHS = {"/health", "/validate", "/matrix/check"}
 
 
 class SerializeRequestsMiddleware:  # pylint: disable=too-few-public-methods  # an ASGI app is one call

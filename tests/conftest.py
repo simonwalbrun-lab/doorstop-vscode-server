@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 from typing import Iterator
 
@@ -123,3 +124,50 @@ def tree_items(client, prefix: str) -> list:
     """The items of one document as GET /tree reports them."""
     tree = client.get("/tree").json()
     return next(d for d in tree["documents"] if d["prefix"] == prefix)["items"]
+
+
+class GitProject:
+    """A git repository around the test project (spec 038): commit, tag, branch and merge it."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def tag(self, name: str) -> None:
+        self.git("tag", name)
+
+    def branch(self, name: str) -> None:
+        self.git("checkout", "-q", "-b", name)
+
+    def checkout(self, name: str) -> None:
+        self.git("checkout", "-q", name)
+
+    def merge(self, name: str) -> str:
+        self.git("merge", "-q", "--no-ff", "-m", f"merge {name}", name)
+        return self.git("rev-parse", "HEAD")
+
+
+@pytest.fixture
+def git_project(project_root: Path) -> GitProject:
+    """``project_root`` as a fresh git repository on branch main, with a local identity."""
+    repo = GitProject(project_root)
+    repo.git("init", "-q")
+    repo.git("checkout", "-q", "-b", "main")
+    identity = {
+        "user.name": "Test",
+        "user.email": "test@example.invalid",
+        "commit.gpgsign": "false",
+        "core.autocrlf": "false",
+    }
+    for key, value in identity.items():
+        repo.git("config", key, value)
+    return repo

@@ -12,6 +12,7 @@ from doorstop_server.routers import (
     filters,
     health,
     items,
+    matrix,
     review,
     tree,
     validation,
@@ -33,6 +34,9 @@ def create_app(settings: Settings) -> FastAPI:
     app.state.tree_responses = {}
     # GET /filter/vocabulary answer, same tree_version rule.
     app.state.filter_vocabulary = None
+    # Doorstop trees of past commits for POST /matrix (spec 038), deleted at shutdown.
+    app.state.matrix_trees = matrix.TreeCache()
+    app.router.on_shutdown.append(app.state.matrix_trees.clear)
     use_libyaml()
 
     app.add_middleware(SerializeRequestsMiddleware)
@@ -49,5 +53,6 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(validation.router)
     app.include_router(filters.router)
     app.include_router(batch.router)
+    app.include_router(matrix.router)
 
     return app

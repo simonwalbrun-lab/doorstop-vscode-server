@@ -8,6 +8,7 @@ from pathlib import Path
 
 import doorstop
 import pytest
+import yaml
 
 from .conftest import add_document, add_item
 
@@ -407,3 +408,72 @@ def test_five_hundred_items_in_under_ten_seconds(client, document, project_root)
 
     assert set(statuses(response).values()) == {"changed"}
     assert elapsed < 10, f"{elapsed:.1f} s"
+
+
+def set_defaults(project_root: Path, prefix: str, **defaults) -> None:
+    """Writes `attributes: defaults:` into the document's .doorstop.yml (Doorstop's own config key)."""
+    config = project_root / "reqs" / prefix / ".doorstop.yml"
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data.setdefault("attributes", {})["defaults"] = defaults
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+# Spec 038 FR-015
+def test_reset_sets_the_document_defaults(client, document, project_root):
+    add_document(client, project_root, "TST")
+    add_item(client, "TST")
+    add_item(client, "TST")
+    set_custom(project_root, "TST-001", result="pass", tester="A")
+    set_defaults(project_root, "TST", result="not_run", tester="")
+
+    planned = results(batch(client, "[reset]", ["TST-001"], dry_run=True))
+    assert planned["TST-001"]["status"] == "changed"
+    assert value(project_root, "TST-001", "result") == "pass"  # a dry run writes nothing
+
+    response = batch(client, '[reset, {set: {tester: "B"}}]', ["TST-001", "TST-002"])
+    assert statuses(response) == {"TST-001": "changed", "TST-002": "changed"}
+    assert (value(project_root, "TST-001", "result"), value(project_root, "TST-001", "tester")) == ("not_run", "B")
+
+
+# Spec 038 FR-015
+def test_reset_without_defaults_is_skipped(client, document, project_root):
+    add_document(client, project_root, "TST")
+    add_item(client, "TST")
+    outcome = results(batch(client, "[reset]", ["TST-001"]))["TST-001"]
+    assert (outcome["status"], outcome["reason"]) == ("skipped", "document has no attribute defaults")
+
+
+# Spec 038 FR-015
+def test_a_matrix_cell_is_a_batch_query(client, document, project_root):
+    add_document(client, project_root, "TST")
+    add_item(client, "TST")
+    query = 'filter: document == "TST"\ncolumns: {commits: true}\nshow: result\nedit: [{add: {result: "retest"}}]\n'
+    response = client.post("/batch", json={"query": query, "uids": ["TST-001"], "dryRun": False})
+    assert statuses(response) == {"TST-001": "changed"}
+    assert value(project_root, "TST-001", "result") == "retest"
+
+
+# Spec 038 FR-015
+def test_reset_never_writes_protected_fields(client, document, project_root):
+    add_document(client, project_root, "TST")
+    add_item(client, "TST")
+    add_item(client)
+    tree = build(project_root)
+    tree.find_item("TST-001").link("REQ-001")
+    set_custom(project_root, "TST-001", result="pass")
+    set_defaults(project_root, "TST", result="not_run", links=[], reviewed=None, header="x")
+
+    assert statuses(batch(client, "[reset]", ["TST-001"])) == {"TST-001": "changed"}
+    item = build(project_root).find_item("TST-001")
+    assert [str(uid) for uid in item.links] == ["REQ-001"]
+    assert (item.get("result"), str(item.header)) == ("not_run", "")
+
+
+# Spec 038 FR-015
+def test_reset_skips_items_already_at_their_defaults(client, document, project_root):
+    add_document(client, project_root, "TST")
+    add_item(client, "TST")
+    set_custom(project_root, "TST-001", result="not_run")
+    set_defaults(project_root, "TST", result="not_run")
+    outcome = results(batch(client, "[reset]", ["TST-001"], dry_run=True))["TST-001"]
+    assert (outcome["status"], outcome["reason"]) == ("skipped", "already at the defaults")

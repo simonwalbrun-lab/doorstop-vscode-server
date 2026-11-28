@@ -25,6 +25,8 @@ router = APIRouter()
 
 FIELD_OPERATIONS = ("set", "add", "remove", "appendEntry", "removeEntry")
 GENERATE = "generateChildren"
+# Sets every field of the document's attribute defaults back to its default (spec 038 FR-015).
+RESET = "reset"
 # Standard attributes a batch may change, with `set` only (FR-012).
 SETTABLE_STANDARD = frozenset({"active", "normative", "derived", "level", "text", "ref"})
 _FIELD_NAME = re.compile(r"[A-Za-z_][\w-]*")
@@ -122,6 +124,9 @@ def compile_edit(node) -> List[Operation]:
         raise _invalid('`edit:` needs a non-empty list of operations, e.g. - set: {status: "done"}.')
     operations: List[Operation] = []
     for entry in node:
+        if entry == RESET:  # a bare list entry, `- reset` (spec 038 FR-015)
+            operations.append((RESET, None))
+            continue
         if not isinstance(entry, dict) or len(entry) != 1:
             raise _invalid(f"Each edit entry is one operation, got {entry!r}.")
         ((operation, params),) = entry.items()
@@ -138,7 +143,7 @@ def compile_edit(node) -> List[Operation]:
             )
         else:
             raise _invalid(
-                f"Unknown edit operation `{operation}`. Use {', '.join(FIELD_OPERATIONS)} or {GENERATE}."
+                f"Unknown edit operation `{operation}`. Use {', '.join(FIELD_OPERATIONS)}, {RESET} or {GENERATE}."
             )
     if len(operations) > 1 and any(operation == GENERATE for operation, _ in operations):
         raise _invalid(f"`{GENERATE}` cannot be combined with other operations; run them separately.")
@@ -173,6 +178,15 @@ def plan_item(data: dict, operations: List[Operation]) -> Tuple[dict, set, List[
     data = dict(data)
     changed, removed, reasons = set(), set(), []
     for operation, params in operations:
+        if operation == RESET:  # params: the item's document defaults, filled in by _apply_fields
+            differing, reason = _reset_values(data, params)
+            if reason:
+                reasons.append(reason)
+            for name, value in differing.items():
+                data[name] = value
+                changed.add(name)
+                removed.discard(name)
+            continue
         if operation == "remove":
             for name in params:
                 if name in data:
@@ -199,6 +213,14 @@ def plan_item(data: dict, operations: List[Operation]) -> Tuple[dict, set, List[
     return {name: data[name] for name in changed}, removed, reasons
 
 
+def _reset_values(data: dict, defaults: Optional[dict]) -> Tuple[dict, Optional[str]]:
+    """(defaults that differ from the item, skip reason) for ``reset`` (spec 038 FR-015)."""
+    if not defaults:
+        return {}, "document has no attribute defaults"
+    differing = {name: value for name, value in defaults.items() if data.get(name) != value}
+    return differing, None if differing else "already at the defaults"
+
+
 def _skip_reason(operation: str, present: bool, current, value) -> Optional[str]:
     """Why a field operation does not apply to an item, or None (FR-004..FR-008)."""
     if operation == "set":
@@ -221,7 +243,7 @@ def _apply_fields(items: Dict[str, Optional[Item]], operations, dry_run: bool) -
         if item is None:
             continue
         for _, params in operations:
-            for name in params:
+            for name in params or ():
                 if name not in SETTABLE_STANDARD and is_protected_field(item, name):
                     raise _protected(name, "cannot be changed by a batch edit")
         break
@@ -231,7 +253,7 @@ def _apply_fields(items: Dict[str, Optional[Item]], operations, dry_run: bool) -
             results.append(BatchItemResult(uid=uid, status="skipped", reason="item not found"))
             continue
         try:
-            changes, removed, reasons = plan_item(item.data, operations)
+            changes, removed, reasons = plan_item(item.data, _with_defaults(item, operations))
             if not changes and not removed:
                 results.append(BatchItemResult(uid=uid, status="skipped", reason="; ".join(reasons)))
                 continue
@@ -241,6 +263,19 @@ def _apply_fields(items: Dict[str, Optional[Item]], operations, dry_run: bool) -
         except Exception as error:  # pylint: disable=broad-except  # FR-013: one item never stops the batch
             results.append(BatchItemResult(uid=uid, status="failed", reason=str(error)))
     return results
+
+
+def _with_defaults(item: Item, operations: List[Operation]) -> List[Operation]:
+    """``reset`` filled in with the item's document defaults (``.doorstop.yml`` → attributes: defaults:)."""
+    # ponytail: Document._attribute_defaults is private Doorstop 3.2 API; switch if Doorstop exposes the defaults.
+    defaults = item.document._attribute_defaults or {}  # pylint: disable=protected-access
+    # Same fields as any batch edit: never links, reviewed, header or other Item attributes.
+    allowed = {
+        name: value
+        for name, value in defaults.items()
+        if name in SETTABLE_STANDARD or not (hasattr(Item, name) or is_protected_field(item, name))
+    }
+    return [(RESET, allowed) if operation == RESET else (operation, params) for operation, params in operations]
 
 
 def _write(item: Item, changes: dict, removed: set) -> None:
@@ -343,6 +378,8 @@ async def batch_edit(body: BatchRequest, request: Request, tree=Depends(get_tree
 
 def _describe(operation: str, params) -> str:
     """``set testrun, owner`` / ``generateChildren into TST (force)``."""
+    if operation == RESET:
+        return RESET
     if operation != GENERATE:
         return f"{operation} {', '.join(params)}"
     flags = [flag for flag in ("force", "blank") if params[flag]]

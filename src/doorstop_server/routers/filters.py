@@ -37,6 +37,21 @@ class _Index(NamedTuple):
 
 
 Predicate = Callable[[object, _Index], bool]
+Compare = Callable[[Callable, object, object], bool]
+# Virtual attributes (spec 038 `suspect`): name -> value of an item within its tree.
+Extra = Dict[str, Callable[[object, _Index], object]]
+
+
+class Leaf(NamedTuple):
+    """One condition of a compiled filter, kept so a failed check can say which (spec 038 FR-009)."""
+
+    source: str
+    name: Optional[str]  # the attribute it reads; None for hasChild / hasParent
+    predicate: Predicate
+    negated: bool  # inside an odd number of not: groups - then *matching* is the failure
+    # The and/or/not groups around it, each with its own `negated`: a leaf is a cause
+    # only when every one of them failed too (an `or` with a passing branch did not).
+    groups: Tuple[Tuple[Predicate, bool], ...] = ()
 
 _COMPARE = {
     ast.Eq: operator.eq,
@@ -50,7 +65,7 @@ _METHOD_ARITY = {"contains": 1, "startsWith": 1, "isEmpty": 0, "isNotEmpty": 0}
 # Bases/JS spelling of the literals, next to Python's True/False/None.
 _LITERAL_NAMES = {"true": True, "false": False, "null": None}
 _HINT = (
-    "Use `attribute <op> value` (==, !=, <, <=, >, >=) or "
+    "Use `attribute <op> value` (==, !=, <, <=, >, >=), `attribute in [value, ...]` or "
     "`attribute.contains(...)` / `.startsWith(...)` / `.isEmpty()` / `.isNotEmpty()`; "
     "combine and negate with and: / or: / not: groups (no !, &&, ||)."
 )
@@ -134,7 +149,8 @@ def _literal(node: ast.AST, expr: str):
     raise _invalid(f"Expected a literal value in `{expr}`. {_HINT}")
 
 
-def _compile_expression(expr: str) -> Predicate:
+def _compile_expression(expr: str, compare: Compare = _compare, extra: Optional[Extra] = None) -> Tuple[str, Predicate]:
+    """(attribute name, predicate) of one expression."""
     source, hyphenated = expr.strip(), None
     match = _LEADING_NAME.match(source)
     if match and "-" in match.group(1):
@@ -143,20 +159,25 @@ def _compile_expression(expr: str) -> Predicate:
     def attribute(name: str) -> str:
         return hyphenated if hyphenated and name == _PLACEHOLDER else name
 
+    def getter(name: str) -> Callable[[object, _Index], object]:
+        virtual = (extra or {}).get(name)
+        return virtual if virtual else lambda item, _index: _value(item, name)
+
     try:
         node = ast.parse(source, mode="eval").body
     except SyntaxError:
         raise _invalid(f"Cannot parse `{expr}`. {_HINT}") from None
 
-    if (
-        isinstance(node, ast.Compare)
-        and len(node.ops) == 1
-        and type(node.ops[0]) in _COMPARE
-        and isinstance(node.left, ast.Name)
-    ):
-        name, op = attribute(node.left.id), _COMPARE[type(node.ops[0])]
-        literal = _literal(node.comparators[0], expr)
-        return lambda item, _index: _compare(op, _value(item, name), literal)
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.left, ast.Name):
+        name = attribute(node.left.id)
+        get = getter(name)
+        if type(node.ops[0]) in _COMPARE:
+            op = _COMPARE[type(node.ops[0])]
+            literal = _literal(node.comparators[0], expr)
+            return name, lambda item, index: compare(op, get(item, index), literal)
+        if isinstance(node.ops[0], ast.In) and isinstance(node.comparators[0], ast.List):
+            options = [_literal(element, expr) for element in node.comparators[0].elts]
+            return name, lambda item, index: any(compare(operator.eq, get(item, index), o) for o in options)
 
     if (  # pylint: disable=too-many-boolean-expressions  # one AST shape, read top to bottom
         isinstance(node, ast.Call)
@@ -168,14 +189,29 @@ def _compile_expression(expr: str) -> Predicate:
     ):
         name, method = attribute(node.func.value.id), node.func.attr
         literal = _literal(node.args[0], expr) if node.args else None
-        return lambda item, _index: _call(method, _value(item, name), literal)
+        get = getter(name)
+        return name, lambda item, index: _call(method, get(item, index), literal)
 
     raise _invalid(f"Unsupported expression `{expr}`. {_HINT}")
 
 
-def _compile(node) -> Predicate:
+def _compile(  # pylint: disable=too-many-arguments,too-many-positional-arguments  # recursion carries its context
+    node,
+    compare: Compare = _compare,
+    extra: Optional[Extra] = None,
+    leaves: Optional[List[Leaf]] = None,
+    negated: bool = False,
+) -> Predicate:
+    """The predicate of a filter; ``leaves`` (if given) collects its conditions (spec 038)."""
+
+    def leaf(source: str, name: Optional[str], predicate: Predicate) -> Predicate:
+        if leaves is not None:
+            leaves.append(Leaf(source, name, predicate, negated))
+        return predicate
+
     if isinstance(node, str):
-        return _compile_expression(node)
+        name, predicate = _compile_expression(node, compare, extra)
+        return leaf(node.strip(), name, predicate)
     if not isinstance(node, dict):
         raise _invalid(f"Not a filter: {node!r}. {_HINT}")
     if len(node) != 1:
@@ -188,24 +224,36 @@ def _compile(node) -> Predicate:
     if key in ("and", "or", "not"):
         if not isinstance(value, list) or not value:
             raise _invalid(f"`{key}:` needs a non-empty list of filters.")
-        parts = [_compile(part) for part in value]
-        if key == "and":
-            return lambda item, index: all(p(item, index) for p in parts)
-        if key == "or":
-            return lambda item, index: any(p(item, index) for p in parts)
-        return lambda item, index: not any(p(item, index) for p in parts)
+        inner_negated = negated != (key == "not")
+        inner: Optional[List[Leaf]] = None if leaves is None else []
+        parts = [_compile(part, compare, extra, inner, inner_negated) for part in value]
+        def group(item, index) -> bool:
+            matches = (p(item, index) for p in parts)
+            if key == "and":
+                return all(matches)
+            return any(matches) if key == "or" else not any(matches)
+
+        if leaves is not None and inner is not None:
+            leaves.extend(found._replace(groups=((group, negated),) + found.groups) for found in inner)
+        return group
 
     if key == "hasChild":
-        inner = _compile(value)
-        return lambda item, index: any(
-            inner(child, index) for child in index.children.get(str(item.uid), ())
+        inner = _compile(value, compare, extra)
+        return leaf(
+            f"hasChild: {value}",
+            None,
+            lambda item, index: any(inner(child, index) for child in index.children.get(str(item.uid), ())),
         )
 
     if key == "hasParent":
-        inner = _compile(value)
+        inner = _compile(value, compare, extra)
         # Links to unknown UIDs are skipped, not an error.
-        return lambda item, index: any(
-            inner(index.items[str(uid)], index) for uid in item.links if str(uid) in index.items
+        return leaf(
+            f"hasParent: {value}",
+            None,
+            lambda item, index: any(
+                inner(index.items[str(uid)], index) for uid in item.links if str(uid) in index.items
+            ),
         )
 
     raise _invalid(f"Unknown key `{key}:`. Use and, or, not, hasChild or hasParent.")
@@ -245,20 +293,24 @@ def compile_filter(query: str) -> Tuple[Predicate, Optional[List[str]], Optional
     return _compile(node), None, None
 
 
+def index_tree(tree) -> Tuple[List[object], _Index]:
+    """Every item of a loaded tree in GET /tree order (Doorstop's Item.__lt__: level, then UID;
+    inactive items included), and the lookup filters evaluate against."""
+    ordered = [item for document in tree for item in sorted(document)]
+    children: Dict[str, List[object]] = defaultdict(list)
+    for item in ordered:
+        for uid in item.links:
+            children[str(uid)].append(item)
+    return ordered, _Index({str(item.uid): item for item in ordered}, children)
+
+
 @router.post("/filter", response_model=FilterResponse)
 async def filter_items(body: FilterRequest, tree=Depends(get_tree_for_reading)) -> FilterResponse:
     predicate, columns, edit = compile_filter(body.query)
     default_columns = columns is None
     columns = DEFAULT_COLUMNS if columns is None else columns
     load_items(tree)
-    # Same order as GET /tree (Doorstop's Item.__lt__: level, then UID);
-    # inactive items are included.
-    ordered = [item for document in tree for item in sorted(document)]
-    children: Dict[str, List[object]] = defaultdict(list)
-    for item in ordered:
-        for uid in item.links:
-            children[str(uid)].append(item)
-    index = _Index({str(item.uid): item for item in ordered}, children)
+    ordered, index = index_tree(tree)
 
     return FilterResponse(
         columns=columns,
